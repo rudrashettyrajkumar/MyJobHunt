@@ -1,6 +1,11 @@
 import { NextResponse } from 'next/server';
+import { rateLimit, readBody, tooLarge } from '../../../lib/guard';
 import { chatWithFallback } from '../../../lib/llm';
 import { parseLlmJson } from '../../../lib/emails';
+
+// Vercel itself refuses request bodies over 4.5 MB.
+const MAX_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_BODY_BYTES = MAX_FILE_BYTES + 64 * 1024;
 
 export const maxDuration = 60;
 export const dynamic = 'force-dynamic';
@@ -44,9 +49,16 @@ function fallbackProfile(text) {
  * file's SHA-256 hash so the same resume is never re-parsed (or re-billed).
  */
 export async function POST(req) {
+  const limited = rateLimit(req, 'parse-resume', 10);
+  if (limited) return limited;
+  const raw = await readBody(req, MAX_BODY_BYTES);
+  if (!raw) return tooLarge();
+
   let form;
   try {
-    form = await req.formData();
+    form = await new Response(raw, {
+      headers: { 'Content-Type': req.headers.get('content-type') || '' },
+    }).formData();
   } catch {
     return NextResponse.json({ error: 'Expected multipart form data' }, { status: 400 });
   }
@@ -54,8 +66,8 @@ export async function POST(req) {
   if (!file || typeof file.arrayBuffer !== 'function') {
     return NextResponse.json({ error: 'No file uploaded' }, { status: 400 });
   }
-  if (file.size > 8 * 1024 * 1024) {
-    return NextResponse.json({ error: 'File too large (max 8 MB)' }, { status: 400 });
+  if (file.size > MAX_FILE_BYTES) {
+    return NextResponse.json({ error: 'File too large (max 4 MB)' }, { status: 400 });
   }
 
   const name = (file.name || '').toLowerCase();
@@ -85,6 +97,7 @@ export async function POST(req) {
     );
   }
 
+  text = text.slice(0, 40000); // plenty for a resume, and keeps the clean-up below fast
   text = text.replace(/\u0000/g, '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
   // PDF text layers often break emails with stray spaces ("name@gm ail.com") — rejoin them.
   text = text

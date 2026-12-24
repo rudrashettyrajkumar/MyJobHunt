@@ -1,4 +1,6 @@
 import { NextResponse } from 'next/server';
+import { readJson } from '../../../lib/guard';
+import { assertPublicUrl, safeFetchText } from '../../../lib/safeFetch';
 import {
   findEmails,
   rankEmails,
@@ -15,33 +17,38 @@ export const dynamic = 'force-dynamic';
 const UA =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
 
-async function fetchText(url, timeoutMs = 10000) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+/** Free reader-mode extraction (Jina Reader) first, direct fetch as fallback. */
+async function fetchJobPage(input) {
+  let url;
   try {
-    const r = await fetch(url, {
-      headers: { 'User-Agent': UA },
-      signal: ctrl.signal,
-      cache: 'no-store',
-    });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    return await r.text();
-  } finally {
-    clearTimeout(timer);
+    url = (await assertPublicUrl(input)).href;
+  } catch {
+    return ''; // private, malformed or unresolvable: ask nobody to fetch it
   }
-}
-
-/** Free reader-mode extraction (Jina Reader) first, raw fetch as fallback. */
-async function fetchJobPage(url) {
   for (const target of [`https://r.jina.ai/${url}`, url]) {
     try {
-      const text = await fetchText(target);
-      if (text && text.length > 100) return stripHtml(text).slice(0, 20000);
+      const text = await safeFetchText(target, { headers: { 'User-Agent': UA } });
+      if (text.length > 100) return stripHtml(text).slice(0, 20000);
     } catch {
       /* try next */
     }
   }
   return '';
+}
+
+/** Jobs come from the browser: keep only the expected fields, typed and capped. */
+function cleanJob(job) {
+  const str = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
+  return {
+    id: str(job?.id, 300),
+    title: str(job?.title, 300),
+    company: str(job?.company, 300),
+    url: str(job?.url, 2000),
+    description: str(job?.description, 12000),
+    emails: findEmails(
+      (Array.isArray(job?.emails) ? job.emails.slice(0, 20) : []).map((e) => str(e, 254)).join('\n')
+    ),
+  };
 }
 
 async function llmPick({ apiKey, model, job, candidates }) {
@@ -83,14 +90,10 @@ async function llmPick({ apiKey, model, job, candidates }) {
  * batches so nothing hits the serverless time limit.
  */
 export async function POST(req) {
-  let body;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
-  }
+  const { body, response } = await readJson(req, { route: 'extract', perMinute: 120 });
+  if (response) return response;
 
-  const jobs = Array.isArray(body.jobs) ? body.jobs.slice(0, 8) : [];
+  const jobs = Array.isArray(body.jobs) ? body.jobs.slice(0, 8).map(cleanJob) : [];
   const { apiKey, model, fetchPages = true } = body;
   let llmDisabled = !apiKey || !model;
   let llmError = '';

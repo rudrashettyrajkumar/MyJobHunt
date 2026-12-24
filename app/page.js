@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { csvEscape } from '../lib/csv';
 import { SUGGESTED_MODELS, DEFAULT_FREE_MODEL } from '../lib/llm';
 
 /* ── constants ─────────────────────────────────────────────────────────── */
@@ -43,11 +44,6 @@ function saveLs(key, value) {
   } catch {}
 }
 
-function csvEscape(v = '') {
-  const s = String(v).replace(/"/g, '""');
-  return /[",\n]/.test(s) ? `"${s}"` : s;
-}
-
 /* ── page ──────────────────────────────────────────────────────────────── */
 
 export default function Page() {
@@ -58,9 +54,6 @@ export default function Page() {
   const [apiKey, setApiKey] = useState('');
   const [model, setModel] = useState(DEFAULT_FREE_MODEL);
   const [customModel, setCustomModel] = useState('');
-  const [dbUrl, setDbUrl] = useState('');
-  const [dbStatus, setDbStatus] = useState(null); // {ok, msg}
-  const [dbTesting, setDbTesting] = useState(false);
   const [gmail, setGmail] = useState({ address: '', clientId: '', clientSecret: '', refreshToken: '' });
 
   // Resume
@@ -88,8 +81,6 @@ export default function Page() {
   // Results
   const [jobs, setJobs] = useState([]);
   const [leads, setLeads] = useState([]); // jobs with a confirmed contact
-  const [saveStatus, setSaveStatus] = useState(null);
-  const [saving, setSaving] = useState(false);
   const [draftModal, setDraftModal] = useState(null); // {lead, loading, subject, body, composeUrl, gmailDraftId, error}
   const [copied, setCopied] = useState('');
 
@@ -101,7 +92,6 @@ export default function Page() {
     if (s.apiKey) setApiKey(s.apiKey);
     if (s.model) setModel(s.model);
     if (s.customModel) setCustomModel(s.customModel);
-    if (s.dbUrl) setDbUrl(s.dbUrl);
     if (s.gmail) setGmail((g) => ({ ...g, ...s.gmail }));
     const p = loadLs(LS.prefs, {});
     if (p.profile) setProfile((pr) => ({ ...pr, ...p.profile }));
@@ -117,8 +107,9 @@ export default function Page() {
 
   useEffect(() => {
     if (!hydrated) return;
-    saveLs(LS.settings, { apiKey, model, customModel, dbUrl, gmail });
-  }, [hydrated, apiKey, model, customModel, dbUrl, gmail]);
+    // Rewriting without dbUrl also erases one saved by an older version.
+    saveLs(LS.settings, { apiKey, model, customModel, gmail });
+  }, [hydrated, apiKey, model, customModel, gmail]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -188,7 +179,6 @@ export default function Page() {
     setSourceStats(null);
     setJobs([]);
     setLeads([]);
-    setSaveStatus(null);
     setHuntProgress(0);
     stopRef.current = false;
     setStep(3);
@@ -241,6 +231,7 @@ export default function Page() {
             }),
           });
           const ed = await er.json();
+          if (er.status === 429) setLlmNotice(ed.error);
           if (ed.llmError) setLlmNotice(`LLM issue (fell back to smart heuristics): ${ed.llmError}`);
           else if (ed.llmFallbackNotice) setLlmNotice(ed.llmFallbackNotice);
           for (const res of ed.results || []) {
@@ -267,62 +258,6 @@ export default function Page() {
       setHunting(false);
     }
   }, [keywords, profile.title, enabledSources, apiKey, effectiveModel]); // eslint-disable-line
-
-  /* ── db save ── */
-  const testDb = useCallback(async () => {
-    setDbTesting(true);
-    setDbStatus(null);
-    try {
-      const r = await fetch('/api/db', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dbUrl, action: 'test' }),
-      });
-      const d = await r.json();
-      setDbStatus(r.ok ? { ok: true, msg: `Connected — table "${d.table}" is ready.` } : { ok: false, msg: d.error });
-    } catch (err) {
-      setDbStatus({ ok: false, msg: String(err.message || err) });
-    } finally {
-      setDbTesting(false);
-    }
-  }, [dbUrl]);
-
-  const saveToDb = useCallback(async () => {
-    setSaving(true);
-    setSaveStatus(null);
-    try {
-      const r = await fetch('/api/db', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          dbUrl,
-          action: 'save',
-          leads: leads.map((l) => ({
-            email: l.contact.email,
-            recruiter: l.contact.owner || null,
-            role: l.title,
-            company: l.company,
-            location: l.location,
-            salary: l.salary,
-            source: l.source,
-            sourceUrl: l.url,
-            confidence: l.contact.confidence,
-            description: l.description?.slice(0, 5000),
-          })),
-        }),
-      });
-      const d = await r.json();
-      setSaveStatus(
-        r.ok
-          ? { ok: true, msg: `Saved ${d.saved} new lead(s) to "${d.table}" (${d.total - d.saved} were already there).` }
-          : { ok: false, msg: d.error }
-      );
-    } catch (err) {
-      setSaveStatus({ ok: false, msg: String(err.message || err) });
-    } finally {
-      setSaving(false);
-    }
-  }, [dbUrl, leads]);
 
   /* ── drafting ── */
   const generateDraft = useCallback(
@@ -405,7 +340,7 @@ export default function Page() {
         <h1>JobHunt</h1>
         <p>
           Search free job boards → extract <b>publicly-posted recruiter emails</b> → apply.
-          100% free stack · your keys stay in your browser · drafts are never auto-sent.
+          100% free stack · your keys are never stored on our server · drafts are never auto-sent.
         </p>
       </header>
 
@@ -421,7 +356,7 @@ export default function Page() {
       {step === 0 && (
         <section className="card">
           <h2>1 · Setup — bring your own (free) AI key</h2>
-          <p className="sub">Everything below stays in your browser's localStorage. Nothing is stored on any server.</p>
+          <p className="sub">Saved only in this browser (localStorage). Your key is sent through our server to OpenRouter when an AI step runs, and Gmail details to Google when you save a draft. We never store them.</p>
 
           <div className="info">
             <b>How the AI part works:</b> this app uses <b>OpenRouter</b> (openrouter.ai) — one key for hundreds of
@@ -461,22 +396,6 @@ export default function Page() {
           </div>
 
           <details className="adv">
-            <summary>Optional · Save leads to your own Postgres database</summary>
-            <div className="info" style={{ marginTop: 10 }}>
-              Paste any Postgres URL (free options: Neon, Supabase). The table <code>jobhunt_leads</code> and its
-              columns are created automatically — nothing else is touched.
-            </div>
-            <label className="field">
-              Database URL
-              <input type="password" placeholder="postgresql://user:pass@host/db" value={dbUrl} onChange={(e) => setDbUrl(e.target.value)} />
-            </label>
-            <button className="btn ghost small" disabled={!dbUrl || dbTesting} onClick={testDb}>
-              {dbTesting ? <span className="spin" /> : 'Test connection'}
-            </button>
-            {dbStatus && <div className={`info ${dbStatus.ok ? 'ok' : 'err'}`} style={{ marginTop: 10 }}>{dbStatus.msg}</div>}
-          </details>
-
-          <details className="adv">
             <summary>Optional · Gmail draft credentials (only if you want real Gmail drafts)</summary>
             <div className="info" style={{ marginTop: 10 }}>
               <b>Not required.</b> Without this you still get a one-click "Open in Gmail" compose link for every
@@ -502,7 +421,7 @@ export default function Page() {
         <section className="card">
           <h2>2 · Upload your resume</h2>
           <p className="sub">
-            PDF, DOCX, TXT or MD. Parsed <b>once</b> — the result is cached against the file's fingerprint (SHA-256),
+            PDF, DOCX, TXT or MD, up to 4 MB. Parsed <b>once</b> — the result is cached against the file's fingerprint (SHA-256),
             so re-uploading the same file costs nothing and never re-runs extraction.
           </p>
 
@@ -672,13 +591,8 @@ export default function Page() {
                   {copied === 'all' ? '✓ copied' : 'Copy all emails'}
                 </button>
                 <button className="btn ghost small" disabled={!leads.length} onClick={exportCsv}>Export CSV</button>
-                <button className="btn small" disabled={!leads.length || !dbUrl || saving} onClick={saveToDb} title={dbUrl ? '' : 'Add a database URL in Setup first'}>
-                  {saving ? <span className="spin" /> : 'Save to my DB'}
-                </button>
               </div>
             </div>
-
-            {saveStatus && <div className={`info ${saveStatus.ok ? 'ok' : 'err'}`}>{saveStatus.msg}</div>}
 
             {!leads.length && (
               <div className="info warn">
