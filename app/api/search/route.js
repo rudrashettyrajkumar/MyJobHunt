@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { readJson } from '../../../lib/guard';
 import { searchAllSources, SOURCE_NAMES } from '../../../lib/sources';
 
 export const maxDuration = 60;
@@ -10,14 +11,13 @@ export const dynamic = 'force-dynamic';
  * per-source status comes back in sourceStats so the UI can show it.
  */
 export async function POST(req) {
-  let body;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
-  }
+  const { body, response } = await readJson(req, { route: 'search', perMinute: 10 });
+  if (response) return response;
 
-  const keywords = Array.isArray(body.keywords) ? body.keywords.slice(0, 5) : [];
+  const keywords = (Array.isArray(body.keywords) ? body.keywords : [])
+    .filter((k) => typeof k === 'string' && k.trim())
+    .slice(0, 5)
+    .map((k) => k.slice(0, 100));
   if (!keywords.length) {
     return NextResponse.json({ error: 'Provide at least one keyword or role' }, { status: 400 });
   }

@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { readJson } from '../../../lib/guard';
 import { chatWithFallback } from '../../../lib/llm';
 import { parseLlmJson } from '../../../lib/emails';
 
@@ -13,6 +14,11 @@ Respond with STRICT JSON only: {"subject":"<max 70 chars>","body":"<plain text, 
 
 function b64url(str) {
   return Buffer.from(str).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/** Job text reaches the model, so its reply must not be able to add mail headers. */
+function headerValue(value) {
+  return String(value).replace(/[\r\n]+/g, ' ').trim();
 }
 
 /** Create a real Gmail draft using the user's own OAuth app credentials. */
@@ -33,9 +39,9 @@ async function createGmailDraft({ clientId, clientSecret, refreshToken }, to, su
   }
 
   const mime = [
-    `From: ${from}`,
-    `To: ${to}`,
-    `Subject: ${subject}`,
+    `From: ${headerValue(from)}`,
+    `To: ${headerValue(to)}`,
+    `Subject: ${headerValue(subject)}`,
     'Content-Type: text/plain; charset="UTF-8"',
     '',
     body,
@@ -63,14 +69,16 @@ async function createGmailDraft({ clientId, clientSecret, refreshToken }, to, su
  * Drafts are never sent automatically.
  */
 export async function POST(req) {
-  let body;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
-  }
-  const { contact, profile, apiKey, model, gmail } = body;
-  if (!contact?.email) return NextResponse.json({ error: 'No contact email' }, { status: 400 });
+  const { body, response } = await readJson(req, { route: 'draft', perMinute: 20 });
+  if (response) return response;
+  const { profile, apiKey, model, gmail } = body;
+  const contact = Object.fromEntries(
+    ['email', 'company', 'role', 'recruiter', 'description'].map((k) => [
+      k,
+      typeof body.contact?.[k] === 'string' ? body.contact[k] : '',
+    ])
+  );
+  if (!contact.email) return NextResponse.json({ error: 'No contact email' }, { status: 400 });
   if (!apiKey || !model) {
     return NextResponse.json(
       { error: 'Drafting needs an OpenRouter API key and model (set them in Setup)' },
@@ -78,7 +86,7 @@ export async function POST(req) {
     );
   }
 
-  const user = `CANDIDATE PROFILE:\n${JSON.stringify(profile || {}, null, 2)}\n\nTARGET:\nrole: ${
+  const user = `CANDIDATE PROFILE:\n${JSON.stringify(profile || {}, null, 2).slice(0, 6000)}\n\nTARGET:\nrole: ${
     contact.role || 'the open role'
   }\ncompany: ${contact.company || ''}\nrecruiter: ${contact.recruiter || 'Hiring team'}\n\nJOB POSTING EXCERPT:\n${(
     contact.description || ''
@@ -93,8 +101,8 @@ export async function POST(req) {
       llmFallbackNotice = `"${fallbackFrom}" is unavailable right now — used "${modelUsed}" instead.`;
     }
     const parsed = parseLlmJson(reply);
-    subject = (parsed.subject || `Application: ${contact.role || 'open role'}`).slice(0, 120);
-    text = parsed.body || reply;
+    subject = String(parsed.subject || `Application: ${contact.role || 'open role'}`).slice(0, 120);
+    text = String(parsed.body || reply);
   } catch (err) {
     return NextResponse.json({ error: `LLM draft failed: ${String(err.message || err)}` }, { status: 502 });
   }
